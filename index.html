@@ -9,10 +9,20 @@
     body, html { width: 100%; height: 100%; overflow: hidden; background: #120818; font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #fff; }
     #game-canvas { display: block; width: 100%; height: 100%; }
 
+    /* Visible On-Screen Error Banner */
+    #fatal-error {
+      display: none; position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+      z-index: 9999; width: 92%; max-width: 560px; background: #3b0d16;
+      border: 2px solid #ff4d6d; border-radius: 12px; padding: 14px 18px;
+      color: #ffe5ec; font-size: 0.9rem; line-height: 1.4;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.85);
+    }
+    #fatal-error strong { display: block; color: #ff758f; margin-bottom: 4px; font-size: 1rem; }
+
     /* Lobby Overlay */
     #lobby {
       position: fixed; inset: 0; z-index: 20;
-      background: radial-gradient(circle at center, rgba(28, 14, 38, 0.85), rgba(10, 5, 16, 0.96));
+      background: radial-gradient(circle at center, rgba(28, 14, 38, 0.82), rgba(10, 5, 16, 0.95));
       display: flex; align-items: center; justify-content: center; padding: 16px;
       backdrop-filter: blur(6px);
     }
@@ -98,6 +108,12 @@
 </head>
 <body>
 
+  <!-- Visible On-Screen Error Box -->
+  <div id="fatal-error" role="alert">
+    <strong>Game Initialization Error</strong>
+    <span id="fatal-error-text"></span>
+  </div>
+
   <!-- Lobby / Setup Screen -->
   <div id="lobby">
     <div class="card">
@@ -121,12 +137,12 @@
         </div>
       </div>
 
-      <button class="btn btn-primary" id="btn-solo">Start Solo Race</button>
-      <button class="btn btn-secondary" id="btn-host">Host 2P Room (Get Code)</button>
+      <button type="button" class="btn btn-primary" id="btn-solo">Start Solo Race</button>
+      <button type="button" class="btn btn-secondary" id="btn-host">Host 2P Room (Get Code)</button>
 
       <div class="row">
         <input type="text" id="join-code" maxlength="5" placeholder="CODE" />
-        <button class="btn btn-secondary" id="btn-join">Join Friend</button>
+        <button type="button" class="btn btn-secondary" id="btn-join">Join Friend</button>
       </div>
 
       <div id="net-status"></div>
@@ -174,14 +190,61 @@
 
   <canvas id="game-canvas"></canvas>
 
-  <!-- Three.js r187 and PeerJS 1.5.5 from CDN (No build step required) -->
-  <script src="https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.5/peerjs.min.js"></script>
+  <!-- Fixed-version UMD CDN libraries (No import maps or ES modules) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" crossorigin="anonymous"></script>
 
   <script>
-    (() => {
+    // Global error helper so failures never fail silently
+    function showError(message) {
+      const box = document.getElementById('fatal-error');
+      const text = document.getElementById('fatal-error-text');
+      if (box && text) {
+        text.textContent = message;
+        box.style.display = 'block';
+      }
+      console.error('[LAMBO SUNSET GP]', message);
+    }
+
+    window.addEventListener('error', (event) => {
+      if (event && event.message) {
+        showError('Runtime error: ' + event.message);
+      }
+    });
+
+    (function initGame() {
       // =========================================================================
-      // 1. CONFIGURATION & GLOBAL STATE
+      // 1. VERIFY CDN LIBRARIES & WEBGL SUPPORT
+      // =========================================================================
+      if (typeof window.THREE === 'undefined') {
+        showError('Three.js (r128) failed to load from cdnjs.cloudflare.com. Check your internet connection or ad-blocker and reload.');
+        return;
+      }
+
+      if (typeof window.Peer === 'undefined') {
+        showError('PeerJS (1.5.4) failed to load from cdn.jsdelivr.net. Solo mode still works, or check your network for multiplayer.');
+      }
+
+      const canvas = document.getElementById('game-canvas');
+      let renderer;
+      try {
+        renderer = new THREE.WebGLRenderer({
+          canvas,
+          antialias: true,
+          powerPreference: 'high-performance'
+        });
+      } catch (err) {
+        showError('Could not initialize WebGLRenderer: ' + (err && err.message ? err.message : 'WebGL is disabled or unsupported in this browser.'));
+        return;
+      }
+
+      if (!renderer || !renderer.getContext()) {
+        showError('WebGL context could not be created. Enable hardware acceleration in your browser settings.');
+        return;
+      }
+
+      // =========================================================================
+      // 2. CONFIGURATION & GLOBAL STATE
       // =========================================================================
       const CONFIG = {
         roadWidth: 16,
@@ -213,7 +276,7 @@
       const input = { forward: 0, brake: 0, steer: 0, handbrake: false };
 
       // =========================================================================
-      // 2. WEB AUDIO ENGINE & TIRE SCREECH SYNTHESIZER
+      // 3. WEB AUDIO ENGINE & TIRE SCREECH SYNTHESIZER
       // =========================================================================
       class SoundEngine {
         constructor() {
@@ -222,60 +285,61 @@
         }
         init() {
           if (this.initialized) return;
-          const AudioCtx = window.AudioContext || window.webkitAudioContext;
-          if (!AudioCtx) return;
-          this.ctx = new AudioCtx();
+          try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+            this.ctx = new AudioCtx();
 
-          // Dual-oscillator V10/V12 engine synth
-          this.osc1 = this.ctx.createOscillator();
-          this.osc2 = this.ctx.createOscillator();
-          this.osc1.type = 'sawtooth';
-          this.osc2.type = 'triangle';
+            this.osc1 = this.ctx.createOscillator();
+            this.osc2 = this.ctx.createOscillator();
+            this.osc1.type = 'sawtooth';
+            this.osc2.type = 'triangle';
 
-          this.engineFilter = this.ctx.createBiquadFilter();
-          this.engineFilter.type = 'lowpass';
-          this.engineFilter.frequency.value = 260;
+            this.engineFilter = this.ctx.createBiquadFilter();
+            this.engineFilter.type = 'lowpass';
+            this.engineFilter.frequency.value = 260;
 
-          this.engineGain = this.ctx.createGain();
-          this.engineGain.gain.value = 0.08;
+            this.engineGain = this.ctx.createGain();
+            this.engineGain.gain.value = 0.08;
 
-          this.osc1.connect(this.engineFilter);
-          this.osc2.connect(this.engineFilter);
-          this.engineFilter.connect(this.engineGain);
-          this.engineGain.connect(this.ctx.destination);
-          this.osc1.start();
-          this.osc2.start();
+            this.osc1.connect(this.engineFilter);
+            this.osc2.connect(this.engineFilter);
+            this.engineFilter.connect(this.engineGain);
+            this.engineGain.connect(this.ctx.destination);
+            this.osc1.start();
+            this.osc2.start();
 
-          // White noise buffer for tire drift screech
-          const bufferSize = this.ctx.sampleRate * 2;
-          const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-          const data = noiseBuffer.getChannelData(0);
-          for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+            const bufferSize = this.ctx.sampleRate * 2;
+            const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+            const data = noiseBuffer.getChannelData(0);
+            for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
 
-          this.screechSource = this.ctx.createBufferSource();
-          this.screechSource.buffer = noiseBuffer;
-          this.screechSource.loop = true;
+            this.screechSource = this.ctx.createBufferSource();
+            this.screechSource.buffer = noiseBuffer;
+            this.screechSource.loop = true;
 
-          this.screechFilter = this.ctx.createBiquadFilter();
-          this.screechFilter.type = 'bandpass';
-          this.screechFilter.frequency.value = 1450;
-          this.screechFilter.Q.value = 6.0;
+            this.screechFilter = this.ctx.createBiquadFilter();
+            this.screechFilter.type = 'bandpass';
+            this.screechFilter.frequency.value = 1450;
+            this.screechFilter.Q.value = 6.0;
 
-          this.screechGain = this.ctx.createGain();
-          this.screechGain.gain.value = 0;
+            this.screechGain = this.ctx.createGain();
+            this.screechGain.gain.value = 0;
 
-          this.screechSource.connect(this.screechFilter);
-          this.screechFilter.connect(this.screechGain);
-          this.screechGain.connect(this.ctx.destination);
-          this.screechSource.start();
+            this.screechSource.connect(this.screechFilter);
+            this.screechFilter.connect(this.screechGain);
+            this.screechGain.connect(this.ctx.destination);
+            this.screechSource.start();
 
-          this.initialized = true;
+            this.initialized = true;
+          } catch (e) {
+            console.warn('Web Audio unavailable:', e);
+          }
         }
         update(speedAbs, driftIntensity) {
           if (!this.initialized || !this.ctx) return;
-          if (this.ctx.state === 'suspended') this.ctx.resume();
+          if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
 
-          // Simulate gear shifts across 6 gears for realistic pitch sweep
           const normalized = Math.min(speedAbs / CONFIG.maxSpeed, 1);
           const gearProgress = (normalized * 5.2) % 1;
           const baseFreq = 58 + normalized * 95 + gearProgress * 65;
@@ -285,7 +349,6 @@
           this.engineFilter.frequency.setTargetAtTime(220 + normalized * 950, this.ctx.currentTime, 0.05);
           this.engineGain.gain.setTargetAtTime(0.06 + normalized * 0.07, this.ctx.currentTime, 0.05);
 
-          // Screech volume proportional to lateral slip
           const screechVol = Math.min(Math.max(driftIntensity - 0.25, 0) * 0.14, 0.12);
           this.screechGain.gain.setTargetAtTime(screechVol, this.ctx.currentTime, 0.04);
         }
@@ -293,11 +356,9 @@
       const sound = new SoundEngine();
 
       // =========================================================================
-      // 3. THREE.JS SCENE, RENDERER & SUNSET ENVIRONMENT
+      // 4. THREE.JS SCENE, RENDERER & SUNSET ENVIRONMENT
       // =========================================================================
-      const canvas = document.getElementById('game-canvas');
-      const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75)); // 60 FPS friendly cap
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
       renderer.setSize(window.innerWidth, window.innerHeight);
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.05;
@@ -367,7 +428,7 @@
       scene.add(ground);
 
       // =========================================================================
-      // 4. LOOPING RACE TRACK, BARRIERS & TREES
+      // 5. LOOPING RACE TRACK, BARRIERS & TREES
       // =========================================================================
       const trackControlPoints = [
         new THREE.Vector3(0, 0, 0),
@@ -407,7 +468,6 @@
           roadPositions.push(leftEdge.x, 0.02, leftEdge.z, rightEdge.x, 0.02, rightEdge.z);
           roadUVs.push(0, i * 0.25, 1, i * 0.25);
 
-          // Outer curb vertices
           const leftOuter = pt.clone().addScaledVector(right, -(halfW + curbW));
           const rightOuter = pt.clone().addScaledVector(right, halfW + curbW);
           curbPositions.push(
@@ -448,7 +508,7 @@
         curbGeo.computeVertexNormals();
         scene.add(new THREE.Mesh(curbGeo, new THREE.MeshLambertMaterial({ vertexColors: true })));
 
-        // Guardrail Posts & Rails (Instanced for high FPS)
+        // Guardrail Posts & Rails (Instanced)
         const barrierOffset = halfW + 2.4;
         const postCount = CONFIG.trackSamples * 2;
         const postGeo = new THREE.BoxGeometry(0.35, 1.0, 0.35);
@@ -483,7 +543,7 @@
         }
         scene.add(postInst, railInst);
 
-        // Start / Finish Gantry & Checkered Line
+        // Start / Finish Gantry
         const startPt = trackCurve.getPointAt(0);
         const startTan = trackCurve.getTangentAt(0).normalize();
         const startYaw = Math.atan2(startTan.x, startTan.z);
@@ -537,7 +597,6 @@
           const z = (rand() - 0.5) * 680;
           const candidate = new THREE.Vector3(x, 0, z);
 
-          // Keep trees safely outside the track + barriers
           let minDistSq = Infinity;
           for (let i = 0; i < trackPoints.length; i += 2) {
             const d = candidate.distanceToSquared(trackPoints[i]);
@@ -562,19 +621,17 @@
       buildTrack();
 
       // =========================================================================
-      // 5. PROCEDURAL LAMBORGHINI-STYLE SUPERCAR BUILDER
+      // 6. PROCEDURAL LAMBORGHINI-STYLE SUPERCAR BUILDER
       // =========================================================================
       function createNameSprite(text) {
         const c = document.createElement('canvas');
         c.width = 256; c.height = 64;
         const ctx = c.getContext('2d');
         ctx.fillStyle = 'rgba(15, 10, 24, 0.78)';
-        ctx.beginPath();
-        ctx.roundRect(12, 10, 232, 44, 12);
-        ctx.fill();
+        ctx.fillRect(12, 10, 232, 44);
         ctx.strokeStyle = '#ff8c42';
         ctx.lineWidth = 3;
-        ctx.stroke();
+        ctx.strokeRect(12, 10, 232, 44);
         ctx.fillStyle = '#ffffff';
         ctx.font = 'bold 24px sans-serif';
         ctx.textAlign = 'center';
@@ -598,16 +655,16 @@
         const darkCarbonMat = new THREE.MeshStandardMaterial({ color: 0x16161d, metalness: 0.4, roughness: 0.55 });
         const glassMat = new THREE.MeshStandardMaterial({ color: 0x0b0f19, metalness: 0.9, roughness: 0.1 });
 
-        // Iconic Lamborghini Wedge Side Profile (Extruded along X width)
+        // Lamborghini Wedge Side Profile
         const profile = new THREE.Shape();
-        profile.moveTo(-2.35, 0.28);  // Rear bumper bottom
-        profile.lineTo(2.35, 0.25);   // Front splitter tip
-        profile.lineTo(2.38, 0.48);   // Nose edge
-        profile.lineTo(0.95, 0.84);   // Hood slope
-        profile.lineTo(0.10, 1.18);   // Steep windshield
-        profile.lineTo(-0.85, 1.16);  // Roofline
-        profile.lineTo(-2.22, 0.92);  // Sloped engine deck
-        profile.lineTo(-2.35, 0.55);  // Rear tail
+        profile.moveTo(-2.35, 0.28);
+        profile.lineTo(2.35, 0.25);
+        profile.lineTo(2.38, 0.48);
+        profile.lineTo(0.95, 0.84);
+        profile.lineTo(0.10, 1.18);
+        profile.lineTo(-0.85, 1.16);
+        profile.lineTo(-2.22, 0.92);
+        profile.lineTo(-2.35, 0.55);
         profile.closePath();
 
         const chassisGeo = new THREE.ExtrudeGeometry(profile, {
@@ -617,29 +674,24 @@
           bevelSize: 0.05,
           bevelSegments: 2
         });
-        // Rotate extruded profile so car faces +Z
         chassisGeo.rotateY(-Math.PI / 2);
         chassisGeo.translate(0.98, 0, 0);
-        const chassis = new THREE.Mesh(chassisGeo, bodyMat);
-        car.add(chassis);
+        car.add(new THREE.Mesh(chassisGeo, bodyMat));
 
-        // Tinted Canopy / Windshield Insert
+        // Tinted Canopy
         const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.36, 1.55), glassMat);
         cabin.position.set(0, 1.02, -0.25);
         cabin.rotation.x = 0.14;
         car.add(cabin);
 
-        // Front Splitter & Side Skirts
+        // Front Splitter & Rear Diffuser
         const splitter = new THREE.Mesh(new THREE.BoxGeometry(2.12, 0.1, 4.75), darkCarbonMat);
         splitter.position.set(0, 0.24, 0);
-        car.add(splitter);
-
-        // Rear Diffuser & Quad Exhaust
         const diffuser = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.26, 0.35), darkCarbonMat);
         diffuser.position.set(0, 0.36, -2.32);
-        car.add(diffuser);
+        car.add(splitter, diffuser);
 
-        // Rear Carbon GT Wing
+        // Rear GT Wing
         const wingBlade = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.07, 0.38), darkCarbonMat);
         wingBlade.position.set(0, 1.24, -2.12);
         wingBlade.rotation.x = 0.12;
@@ -649,7 +701,7 @@
         strutR.position.x = 0.55;
         car.add(wingBlade, strutL, strutR);
 
-        // Signature Y-Shaped LED Headlights
+        // Y-Shaped LED Headlights & Taillight Strip
         const headMat = new THREE.MeshBasicMaterial({ color: 0xeaf6ff });
         [-0.74, 0.74].forEach(xPos => {
           const hl = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.07, 0.25), headMat);
@@ -658,13 +710,14 @@
           car.add(hl);
         });
 
-        // Glowing Red Taillight Strip
-        const tailMat = new THREE.MeshBasicMaterial({ color: 0xff1e27 });
-        const tailBar = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.09, 0.08), tailMat);
+        const tailBar = new THREE.Mesh(
+          new THREE.BoxGeometry(1.88, 0.09, 0.08),
+          new THREE.MeshBasicMaterial({ color: 0xff1e27 })
+        );
         tailBar.position.set(0, 0.78, -2.36);
         car.add(tailBar);
 
-        // 4 Wheels (Front wheels sit inside steer pivots)
+        // 4 Wheels
         const tireGeo = new THREE.CylinderGeometry(0.41, 0.41, 0.32, 18);
         tireGeo.rotateZ(Math.PI / 2);
         const tireMat = new THREE.MeshStandardMaterial({ color: 0x141418, roughness: 0.85 });
@@ -722,18 +775,17 @@
       const playerCar = createSupercar(state.playerColor);
       scene.add(playerCar.mesh);
 
-      // Remote player car (hidden until friend connects)
       const remoteCar = createSupercar('#00d2ff', 'Friend');
       remoteCar.mesh.visible = false;
       scene.add(remoteCar.mesh);
 
       // =========================================================================
-      // 6. ARCADE DRIVING PHYSICS & TRACK COLLISIONS
+      // 7. ARCADE DRIVING PHYSICS & TRACK COLLISIONS
       // =========================================================================
       const physics = {
         pos: new THREE.Vector3(0, 0, 0),
         vel: new THREE.Vector3(0, 0, 0),
-        heading: Math.PI, // Aligned with track start tangent
+        heading: Math.PI,
         steerAngle: 0,
         forwardSpeed: 0,
         driftIntensity: 0
@@ -749,6 +801,9 @@
         physics.heading = Math.atan2(startTan.x, startTan.z);
         physics.forwardSpeed = 0;
         physics.driftIntensity = 0;
+
+        playerCar.mesh.position.copy(physics.pos);
+        playerCar.mesh.rotation.y = physics.heading;
       }
       resetCarToTrack(0);
 
@@ -764,7 +819,6 @@
         let forwardSpeed = physics.vel.dot(forwardDir);
         let lateralSpeed = physics.vel.dot(rightDir);
 
-        // Throttle & Braking
         if (input.forward > 0) {
           forwardSpeed += CONFIG.accel * input.forward * dt;
         } else if (input.brake > 0) {
@@ -774,14 +828,12 @@
             forwardSpeed -= CONFIG.accel * 0.65 * input.brake * dt;
           }
         } else {
-          // Natural rolling resistance
           const drag = Math.sign(forwardSpeed) * Math.min(Math.abs(forwardSpeed), CONFIG.coastDrag * dt);
           forwardSpeed -= drag;
         }
 
         forwardSpeed = THREE.MathUtils.clamp(forwardSpeed, CONFIG.reverseMax, CONFIG.maxSpeed);
 
-        // Speed-dependent steering (strong at low speed, gentler at high speed)
         const speedRatio = Math.min(Math.abs(forwardSpeed) / CONFIG.maxSpeed, 1);
         const speedSteerScale = 1.0 - speedRatio * (1.0 - CONFIG.highSpeedSteerFactor);
         const driftTurnBoost = input.handbrake ? 1.28 : 1.0;
@@ -794,7 +846,6 @@
           physics.heading += input.steer * CONFIG.baseSteer * speedSteerScale * driftTurnBoost * reverseSign * dt;
         }
 
-        // Lateral Grip vs. Handbrake Drift Slip
         const lateralGrip = input.handbrake ? 1.45 : 7.8;
         lateralSpeed *= Math.exp(-lateralGrip * dt);
 
@@ -802,7 +853,6 @@
           forwardSpeed *= Math.exp(-0.65 * dt);
         }
 
-        // Reconstruct world velocity
         const newForward = new THREE.Vector3(Math.sin(physics.heading), 0, Math.cos(physics.heading));
         const newRight = new THREE.Vector3(Math.cos(physics.heading), 0, -Math.sin(physics.heading));
         physics.vel.copy(newForward).multiplyScalar(forwardSpeed).addScaledVector(newRight, lateralSpeed);
@@ -811,7 +861,7 @@
         physics.forwardSpeed = forwardSpeed;
         physics.driftIntensity = Math.abs(lateralSpeed) / 14;
 
-        // Track Boundary Guardrail Collision
+        // Track Boundary Collision
         let closestIdx = 0;
         let minDistSq = Infinity;
         for (let i = 0; i < trackPoints.length; i++) {
@@ -826,7 +876,6 @@
         if (distFromCenter > maxAllowedRadius) {
           const pushIn = closestPt.clone().sub(physics.pos).normalize();
           physics.pos.copy(closestPt).addScaledVector(pushIn, -maxAllowedRadius);
-          // Scrub speed on wall scrape
           physics.vel.multiplyScalar(0.78);
         }
 
@@ -848,7 +897,6 @@
           document.getElementById('lap-count').textContent = `${state.lap} / ${CONFIG.totalLaps}`;
         }
 
-        // Apply transforms & wheel animations to player car
         playerCar.mesh.position.copy(physics.pos);
         playerCar.mesh.rotation.y = physics.heading;
         playerCar.frontPivots.forEach(p => p.rotation.y = physics.steerAngle);
@@ -856,7 +904,7 @@
       }
 
       // =========================================================================
-      // 7. THIRD-PERSON CHASE CAMERA
+      // 8. THIRD-PERSON CHASE CAMERA
       // =========================================================================
       const camCurrentPos = new THREE.Vector3();
       const camCurrentLook = new THREE.Vector3();
@@ -879,7 +927,6 @@
         camera.position.copy(camCurrentPos);
         camera.lookAt(camCurrentLook);
 
-        // Dynamic speed FOV
         const targetFov = 62 + speedRatio * 15;
         if (Math.abs(camera.fov - targetFov) > 0.05) {
           camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, dt * 6);
@@ -888,7 +935,7 @@
       }
 
       // =========================================================================
-      // 8. SERVERLESS PEERJS MULTIPLAYER (20 HZ SYNC + SMOOTHING)
+      // 9. SERVERLESS PEERJS MULTIPLAYER (20 HZ SYNC + SMOOTHING)
       // =========================================================================
       let peer = null;
       let conn = null;
@@ -917,14 +964,12 @@
 
         conn.on('open', () => {
           remoteCar.mesh.visible = true;
-          // Send initial profile packet
           conn.send({
             type: 'profile',
             name: state.playerName,
             color: state.playerColor
           });
 
-          // 20 Hz telemetry broadcast
           syncInterval = setInterval(() => {
             if (conn && conn.open) {
               conn.send({
@@ -938,7 +983,7 @@
             }
           }, 1000 / CONFIG.syncRateHz);
 
-          if (!state.started) launchRace();
+          if (!state.started) launchRace(2.4);
         });
 
         conn.on('data', data => {
@@ -970,10 +1015,8 @@
       function updateRemoteCar(dt) {
         if (!remoteCar.mesh.visible || !remoteTarget.hasReceived) return;
 
-        // Smooth position interpolation to eliminate 20Hz network jitter
         remoteCar.mesh.position.lerp(remoteTarget.pos, Math.min(1, dt * 16));
 
-        // Shortest-angle angular interpolation
         let diff = remoteTarget.heading - remoteCar.mesh.rotation.y;
         while (diff < -Math.PI) diff += Math.PI * 2;
         while (diff > Math.PI) diff -= Math.PI * 2;
@@ -984,7 +1027,7 @@
       }
 
       // =========================================================================
-      // 9. UI, COUNTDOWN & INPUT LISTENERS
+      // 10. UI, COUNTDOWN & INPUT LISTENERS
       // =========================================================================
       function formatTime(ms) {
         const totalSec = ms / 1000;
@@ -1001,19 +1044,23 @@
       }
 
       function launchRace(gridOffset = 0) {
+        // Hide lobby and reveal HUD immediately so the 3D scene is guaranteed visible
+        document.getElementById('lobby').style.display = 'none';
+        document.getElementById('hud').style.display = 'block';
+
         applyPlayerCustomization();
         sound.init();
         resetCarToTrack(gridOffset);
 
-        camCurrentPos.copy(physics.pos).add(new THREE.Vector3(0, 3.2, 8));
-        camCurrentLook.copy(physics.pos);
+        const carForward = new THREE.Vector3(Math.sin(physics.heading), 0, Math.cos(physics.heading));
+        camCurrentPos.copy(physics.pos).addScaledVector(carForward, -7.2).add(new THREE.Vector3(0, 3.1, 0));
+        camCurrentLook.copy(physics.pos).addScaledVector(carForward, 6.5).add(new THREE.Vector3(0, 1.1, 0));
+        camera.position.copy(camCurrentPos);
+        camera.lookAt(camCurrentLook);
 
-        document.getElementById('lobby').style.display = 'none';
-        document.getElementById('hud').style.display = 'block';
         state.started = true;
         state.canDrive = false;
 
-        // Start Countdown
         const cdEl = document.getElementById('countdown');
         const steps = ['3', '2', '1', 'GO!'];
         let stepIdx = 0;
@@ -1040,26 +1087,32 @@
           document.querySelectorAll('.swatch').forEach(s => s.classList.remove('active'));
           el.classList.add('active');
           state.playerColor = el.dataset.color;
+          playerCar.setColor(state.playerColor);
         });
       });
 
-      // Solo Start
-      document.getElementById('btn-solo').addEventListener('click', () => launchRace(0));
+      // Solo Start Button
+      document.getElementById('btn-solo').addEventListener('click', () => {
+        launchRace(0);
+      });
 
-      // Host Room
+      // Host Room Button
       document.getElementById('btn-host').addEventListener('click', () => {
         const statusEl = document.getElementById('net-status');
+        if (typeof window.Peer === 'undefined') {
+          statusEl.textContent = 'PeerJS did not load. Check your network connection.';
+          return;
+        }
         const code = generateRoomCode();
         state.roomCode = code;
         statusEl.textContent = 'Creating room...';
 
         peer = new Peer(`LAMBO-GP-${code}`);
         peer.on('open', () => {
-          statusEl.textContent = `Room Code: ${code} — Waiting for friend to join...`;
+          statusEl.textContent = `Room Code: ${code} — Starting track...`;
           const badge = document.getElementById('room-badge');
-          badge.textContent = `ROOM: ${code} (Share)`;
-          badge.onclick = () => navigator.clipboard?.writeText(code);
-          // Host starts on the track immediately while waiting or as friend joins
+          badge.textContent = `ROOM: ${code} (Copy)`;
+          badge.onclick = () => navigator.clipboard && navigator.clipboard.writeText(code);
           launchRace(-2.4);
         });
         peer.on('connection', connection => {
@@ -1070,9 +1123,13 @@
         });
       });
 
-      // Join Room
+      // Join Room Button
       document.getElementById('btn-join').addEventListener('click', () => {
         const statusEl = document.getElementById('net-status');
+        if (typeof window.Peer === 'undefined') {
+          statusEl.textContent = 'PeerJS did not load. Check your network connection.';
+          return;
+        }
         const code = document.getElementById('join-code').value.trim().toUpperCase();
         if (code.length < 4) {
           statusEl.textContent = 'Enter the 5-character room code from your friend.';
@@ -1083,8 +1140,6 @@
         peer.on('open', () => {
           const connection = peer.connect(`LAMBO-GP-${code}`, { reliable: false });
           setupConnection(connection);
-          // Offset guest car on starting grid so cars don't overlap
-          setTimeout(() => { if (state.started) resetCarToTrack(2.4); }, 100);
         });
         peer.on('error', err => {
           statusEl.textContent = `Could not find room "${code}" (${err.type}).`;
@@ -1135,7 +1190,7 @@
       });
 
       // =========================================================================
-      // 10. MAIN 60 FPS GAME LOOP
+      // 11. MAIN 60 FPS GAME LOOP
       // =========================================================================
       let lastTime = performance.now();
       const speedValEl = document.getElementById('speed-val');
@@ -1143,7 +1198,7 @@
 
       function animate(now) {
         requestAnimationFrame(animate);
-        const dt = Math.min((now - lastTime) / 1000, 0.05); // Clamp dt to prevent physics spikes
+        const dt = Math.min((now - lastTime) / 1000, 0.05);
         lastTime = now;
 
         if (state.started) {
